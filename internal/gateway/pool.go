@@ -484,6 +484,16 @@ func (p *proxyTransports) healthCounts() (total, healthy int) {
 func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeaderTimeout time.Duration) (*proxyTransports, error) {
 	p := &proxyTransports{items: make([]*proxyTransport, 0, len(proxies))}
 	for _, raw := range proxies {
+		if raw == CustomProxyEntry && customProxyTransportFactory != nil {
+			client, bun, err := customProxyTransportFactory(raw, cfg, responseHeaderTimeout)
+			if err != nil {
+				return nil, fmt.Errorf("custom proxy %s: %w", raw, err)
+			}
+			proxy := &proxyTransport{index: len(p.items), name: raw, client: client, bun: bun}
+			proxy.healthy.Store(true)
+			p.items = append(p.items, proxy)
+			continue
+		}
 		clean, isPool := config.ParseProxyEntry(raw)
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.MaxIdleConns = cfg.MaxIdleConns
