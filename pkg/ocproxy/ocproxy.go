@@ -138,8 +138,9 @@ func NewBunRoundTripper(dial DialFunc, connectTimeout, responseHeaderTimeout tim
 // Handler returns the OpenAI/Anthropic-compatible HTTP handler.
 func (g *Gateway) Handler() http.Handler { return g.inner.Handler() }
 
-// Start launches model refresh and proxy health-check loops.
+// Start launches pricing metadata, model refresh and proxy health-check loops.
 func (g *Gateway) Start(ctx context.Context) {
+	g.inner.StartPricingMetadata(ctx)
 	g.inner.StartModelRefresh(ctx)
 	g.inner.StartProxyHealthChecks(ctx)
 }

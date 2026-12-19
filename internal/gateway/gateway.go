@@ -181,6 +181,29 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 	return gateway, nil
 }
 
+// StartPricingMetadata creates a pricing metadata registry for the catalog
+// and starts its refresh loop. Standalone runtimes receive this registry from
+// RuntimeController; embedded gateways that construct Gateway directly must
+// call this so zero-cost models whose ids do not contain "free" are recognized
+// as free-tier models.
+func (g *Gateway) StartPricingMetadata(ctx context.Context) {
+	metadata := models.PricingStore("", g.logger)
+	metadata.SetClientProvider(func() []*http.Client {
+		if g.transports == nil {
+			return nil
+		}
+		clients := make([]*http.Client, 0, len(g.transports.items))
+		for _, proxy := range g.transports.items {
+			if proxy != nil && !proxy.keysOnly && proxy.healthy.Load() {
+				clients = append(clients, proxy.client)
+			}
+		}
+		return clients
+	})
+	g.catalog.SetPricingStore(metadata)
+	metadata.Start(ctx)
+}
+
 // anonymousBackoffFromConfig converts the configured hours into the breaker's
 // thresholds and durations. A nil block disables the breaker (threshold 0).
 func anonymousBackoffFromConfig(cfg *config.AnonymousBackoffConfig) anonymousBackoff {
