@@ -144,3 +144,11 @@ func (g *Gateway) Start(ctx context.Context) {
 	g.inner.StartModelRefresh(ctx)
 	g.inner.StartProxyHealthChecks(ctx)
 }
+
+// AnonymousProbeRequest builds the anonymous free-tier health-probe request
+// for model against baseURL: agent-shaped payload, fresh canonical session /
+// project identity, Bearer public and the lane's wire path and headers. It
+// only builds the request; the caller sends it through the node it probes.
+func AnonymousProbeRequest(ctx context.Context, baseURL, model string) (*http.Request, error) {
+	return gateway.AnonymousProbeRequest(ctx, baseURL, model)
+}

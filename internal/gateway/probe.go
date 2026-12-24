@@ -103,6 +103,31 @@ func probeRequestIDs() identity.RequestIDs {
 	}
 }
 
+// AnonymousProbeRequest builds the HTTP request the anonymous free-tier
+// health probe for model sends to baseURL: the same agent-shaped payload,
+// fresh probe identity (canonical session id + project) and lane wire
+// path/headers live anonymous traffic uses (probePayload + probeRequestIDs +
+// upstreamRequest). Embedders that probe individual nodes can send the
+// returned request through the node as-is instead of recreating the shape.
+func AnonymousProbeRequest(ctx context.Context, baseURL, model string) (*http.Request, error) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil, errors.New("anonymous probe: model is empty")
+	}
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		return nil, errors.New("anonymous probe: base URL is empty")
+	}
+	v1 := models.IsV1Upstream(baseURL)
+	body, err := probePayload(model, wire.Chat, "", v1, nil)
+	if err != nil {
+		return nil, err
+	}
+	ids := probeRequestIDs()
+	ids.Request = identity.RandomID("req", 16)
+	return upstreamRequest(ctx, baseURL, wire.Chat, body, ids, anonymousZenKey)
+}
+
 func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult {
 	if !g.catalog.IsFreeModel(model) {
 		return probeResult{reason: "not_free"}
