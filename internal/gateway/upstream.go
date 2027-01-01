@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -449,7 +450,7 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		return nil, errAnonymousLanePaused, 0
 	}
 	defer g.anonymous.ReleaseProbe()
-	if !g.usesWARP(route.ID, config.TierZen, true) {
+	if !g.usesWARP(route.ID, config.TierZen, true, route.ProtocolFor(config.TierZen)) {
 		return g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset)
 	}
 	fallback := g.cfg.Warp.ProxyFallback && g.anonymous.Len() > 0 && !isDiagnosticRequest(ctx)
@@ -457,10 +458,21 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		fallback = false
 	}
 	warpResponse, warpErr, warpAttempts := g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset, fallback)
-	if !fallback || !shouldFallbackWARP(ctx, warpResponse, warpErr) {
+	warpForbidden := g.bypassWARPOnForbidden(ctx, route.ID, warpResponse)
+	if warpForbidden {
+		fallback = g.anonymous.Len() > 0
+		if _, pinned := relayOverrideFrom(ctx); pinned {
+			fallback = false
+		}
+	}
+	if !fallback || !warpForbidden && !shouldFallbackWARP(ctx, warpResponse, warpErr) {
 		return warpResponse, warpErr, warpAttempts
 	}
-	g.logger.Warn("WARP anonymous egress exhausted; trying explicitly enabled proxy fallback", "component", "upstream", "event", "warp_proxy_fallback", "request_id", ids.Request, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResponse))
+	event := "warp_proxy_fallback"
+	if warpForbidden {
+		event = "warp_403_proxy_fallback"
+	}
+	g.logger.Warn("WARP anonymous egress unavailable; trying configured proxy fallback", "component", "upstream", "event", event, "request_id", ids.Request, "model", route.ID, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResponse))
 	bufferRetryResponse(warpResponse)
 	proxyResponse, proxyErr, proxyAttempts := g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset+warpAttempts)
 	if proxyResponse != nil {
@@ -993,7 +1005,7 @@ func (g *Gateway) doSelectedKeyUpstream(ctx context.Context, route models.Route,
 		body = shaped
 	}
 	setRequestShape(ctx, changed, toolRenames)
-	useWARP := !node.bound && g.usesWARP(route.ID, override.Tier, false)
+	useWARP := !node.bound && g.usesWARP(route.ID, override.Tier, false, route.ProtocolFor(override.Tier))
 	proxy := nodes.Proxy(node)
 	if pinned, ok := g.relayPin(ctx, proxy); ok {
 		proxy, useWARP = pinned, false
@@ -1085,7 +1097,7 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 		body = shaped
 	}
 	setRequestShape(ctx, changed, toolRenames)
-	useWARP := g.usesWARP(route.ID, route.Tier, false)
+	useWARP := g.usesWARP(route.ID, route.Tier, false, route.ProtocolFor(route.Tier))
 	// A relay-pinned diagnostic gets exactly one attempt: rotating keys would
 	// no longer describe the relay that was asked for.
 	attemptLimit := g.cfg.Retry.MaxAttempts
@@ -1171,6 +1183,12 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 			g.observeKeyResult(ctx, nodes, node, proxy, resp, err)
 		}
 		g.recordUpstreamAttempt(ctx, route, ids, attemptOffset+attempts, keyID, "key", false, recordProxy, resp, err, attemptDuration)
+		if attemptUseWARP && g.bypassWARPOnForbidden(ctx, route.ID, resp) {
+			useWARP = false
+			// Give the same request one extra attempt through the proxy lane
+			// even when the configured retry budget had already been spent.
+			attemptLimit++
+		}
 		if err == nil && resp.StatusCode/100 == 2 {
 			g.logger.Debug("upstream accepted request", "component", "upstream", "event", "attempt_succeeded", "request_id", ids.Request, "attempt", attempts, "tier", route.Tier, "key_id", keyID, "proxy", proxyLabel, "status", resp.StatusCode, "duration_ms", attemptDuration.Milliseconds())
 			return resp, nil, attempts
@@ -1356,7 +1374,9 @@ func (g *Gateway) recordUpstreamAttempt(ctx context.Context, route models.Route,
 // lane passes anonymousZenKey.
 func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol, body []byte, ids identity.RequestIDs, key string) (*http.Request, error) {
 	endpoint := strings.TrimRight(baseURL, "/") + wire.Path(protocol)
-	if !models.IsV1Upstream(baseURL) {
+	if protocol == wire.SystemOne {
+		endpoint = systemOneEndpoint(baseURL)
+	} else if !models.IsV1Upstream(baseURL) {
 		endpoint = strings.TrimRight(baseURL, "/") + v2EndpointPath(baseURL, protocol)
 	}
 	if protocol == wire.Anthropic && !models.IsV1Upstream(baseURL) {
@@ -1370,7 +1390,7 @@ func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol
 	if models.IsV1Upstream(baseURL) {
 		setV1Headers(req.Header, protocol, body, ids)
 	} else {
-		setV2Headers(req.Header, protocol, ids)
+		setV2Headers(ctx, req.Header, protocol, ids)
 	}
 	if protocol == wire.Anthropic {
 		req.Header.Set("x-api-key", key)
@@ -1382,6 +1402,34 @@ func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	return req, nil
+}
+
+// systemOneEndpoint maps a configured API base to OpenCode's System One
+// decision route. The model catalog publishes its base as
+// /inference/systemone/v1 and the endpoint appends /systemone, so neither the
+// Zen v1 base nor the /inference v2 gateway base can be used verbatim.
+func systemOneEndpoint(baseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return trimmed + "/systemone/v1/systemone"
+	}
+	path := strings.TrimRight(parsed.Path, "/")
+	for _, suffix := range []string{"/zen/go", "/zen", "/inference"} {
+		if strings.HasSuffix(path, suffix) {
+			path = strings.TrimSuffix(path, suffix)
+			break
+		}
+	}
+	switch {
+	case strings.HasSuffix(path, "/inference/systemone/v1"):
+		parsed.Path = path + "/systemone"
+	case strings.HasSuffix(path, "/inference/systemone"):
+		parsed.Path = path + "/v1/systemone"
+	default:
+		parsed.Path = path + "/inference/systemone/v1/systemone"
+	}
+	return parsed.String()
 }
 
 // v2EndpointPath returns the route a 2.1 client posts to on a v2 origin. The
@@ -1396,8 +1444,11 @@ func v2EndpointPath(baseURL string, protocol wire.Protocol) string {
 		return wire.Path(protocol)
 	}
 	family := "openai"
-	if protocol == wire.Anthropic {
+	switch protocol {
+	case wire.Anthropic:
 		family = "anthropic"
+	case wire.SystemOne:
+		family = "systemone"
 	}
 	return "/" + family + wire.Path(protocol)
 }
@@ -1459,7 +1510,21 @@ func setV1Headers(header http.Header, protocol wire.Protocol, body []byte, ids i
 // prj_* project ids with 403 FreeTierError, so neither is sent. Anthropic
 // requests carry a fixed anthropic-beta set; upstreamRequest adds
 // anthropic-version and the beta query.
-func setV2Headers(header http.Header, protocol wire.Protocol, ids identity.RequestIDs) {
+// v2TraceHeaders renders OpenCode 2.x's Effect tracer B3 and W3C traceparent
+// headers: one trace id per session and a fresh span per request.
+func v2TraceHeaders(session string) (string, string) {
+	traceSum := sha256.Sum256([]byte("trace\x00" + session))
+	traceHex := hex.EncodeToString(traceSum[:16])
+	spanBytes := make([]byte, 8)
+	_, _ = rand.Read(spanBytes)
+	spanHex := hex.EncodeToString(spanBytes)
+	parentBytes := make([]byte, 8)
+	_, _ = rand.Read(parentBytes)
+	parentHex := hex.EncodeToString(parentBytes)
+	return traceHex + "-" + spanHex + "-1-" + parentHex, "00-" + traceHex + "-" + spanHex + "-01"
+}
+
+func setV2Headers(ctx context.Context, header http.Header, protocol wire.Protocol, ids identity.RequestIDs) {
 	header.Set("x-opencode-client", "cli")
 	rootSession := ids.Session
 	if ids.ParentSession != "" {
@@ -1472,11 +1537,14 @@ func setV2Headers(header http.Header, protocol wire.Protocol, ids identity.Reque
 	if childSession == "" {
 		childSession = ids.Session
 	}
+	b3, traceparent := v2TraceHeaders(rootSession)
+	header.Set("b3", b3)
+	header.Set("traceparent", traceparent)
 	header.Set("x-session-affinity", rootSession)
 	header.Set("X-Session-Id", rootSession)
 	header.Set("x-opencode-session", rootSession)
 	header.Set("x-opencode-session-id", childSession)
-	header.Set("User-Agent", httpx.V2UserAgent())
+	header.Set("User-Agent", httpx.V2UserAgentLive(ctx))
 	header.Set("x-opencode-project", projectID(ids.Project))
 	if protocol == wire.Anthropic {
 		header.Set("anthropic-beta", "interleaved-thinking-2025-05-14")
