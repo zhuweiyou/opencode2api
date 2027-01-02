@@ -29,6 +29,20 @@ type Config struct {
 	UpstreamAnonymous string
 	Retry             int
 	LogLevel          string
+
+	// WarpEnabled turns on the userspace WARP egress pool for the anonymous
+	// free lane. An embedder that only has a fixed proxy subscription
+	// exhausts the upstream free quota once per exit and then has no way to
+	// rotate; WARP mints fresh exits instead.
+	WarpEnabled bool
+	// WarpPoolSize is the upper bound on WARP exits. Zero means 2.
+	WarpPoolSize int
+	// WarpStack selects the tunnel address family; empty means "ipv6".
+	WarpStack string
+	// WarpSourceIPv6 is the outer IPv6 prefix each exit binds its WireGuard
+	// socket to. Rotating it is what gives a replacement exit a new public
+	// egress instead of reusing a burnt one.
+	WarpSourceIPv6 string
 }
 
 // ProxyTransportFactory builds the regular and Bun-shaped clients for the
@@ -66,14 +80,23 @@ func New(cfg Config, logger *slog.Logger) (*Gateway, error) {
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"
 	}
+	warpStack := cfg.WarpStack
+	if warpStack == "" {
+		warpStack = "ipv6"
+	}
+	warpPoolSize := cfg.WarpPoolSize
+	if warpPoolSize <= 0 {
+		warpPoolSize = 2
+	}
 	ocCfg := config.Config{
 		Listen:     cfg.Listen,
 		ServerKeys: append([]string(nil), cfg.ServerKeys...),
 		Anonymous:  true,
 		Warp: config.WarpConfig{
-			Enabled:  false,
-			PoolSize: 2,
-			Stack:    "ipv6",
+			Enabled:    cfg.WarpEnabled,
+			PoolSize:   warpPoolSize,
+			Stack:      warpStack,
+			SourceIPv6: cfg.WarpSourceIPv6,
 		},
 		Proxies: []string{CustomProxyEntry},
 		Upstream: config.UpstreamConfig{
