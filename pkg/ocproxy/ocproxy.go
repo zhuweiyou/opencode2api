@@ -7,15 +7,18 @@ package ocproxy
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"opencode2api/internal/config"
 	"opencode2api/internal/gateway"
 	"opencode2api/internal/httpx"
 	"opencode2api/internal/telemetry"
+	"opencode2api/internal/warp"
 )
 
 // CustomProxyEntry is the synthetic proxy entry used by the embedding
@@ -63,6 +66,11 @@ func SetProxyTransportFactory(factory ProxyTransportFactory) {
 // Gateway wraps the opencode2api gateway runtime.
 type Gateway struct {
 	inner *gateway.Gateway
+	// warpPool is the userspace WARP egress pool this gateway owns, if WARP is
+	// enabled. It is nil when the free lane leaves through the embedder's proxy
+	// nodes. The pool must outlive every request, so the gateway holds it and
+	// closes it when Start's context ends.
+	warpPool *warp.Pool
 }
 
 // New builds a gateway with the anonymous free-model lane enabled and the
@@ -135,11 +143,45 @@ func New(cfg Config, logger *slog.Logger) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	inner, err := gateway.New(normalized, logger, telemetry.Monitor(), nil)
+
+	// The gateway takes the WARP pool as an argument; a nil pool means the free
+	// lane leaves through the embedder's proxies. Building it here is what makes
+	// Config.WarpEnabled real: registering the first exit is synchronous, so an
+	// unreachable Cloudflare endpoint fails startup instead of every request.
+	var warpPool *warp.Pool
+	if normalized.Warp.Enabled {
+		timeout := time.Duration(normalized.Retry.TimeoutSeconds) * time.Second
+		if timeout <= 0 || timeout > 2*time.Minute {
+			timeout = 2 * time.Minute
+		}
+		if timeout < warp.RegistrationWindow+30*time.Second {
+			timeout = warp.RegistrationWindow + 30*time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		opts := warp.Options{Size: normalized.Warp.PoolSize, Stack: warp.Stack(normalized.Warp.Stack)}
+		if normalized.Warp.SourceIPv6 != "" {
+			prefix, err := netip.ParsePrefix(normalized.Warp.SourceIPv6)
+			if err != nil {
+				cancel()
+				return nil, fmt.Errorf("initialize WARP egress: warp.source_ipv6: %w", err)
+			}
+			opts.SourceIPv6 = prefix.Masked()
+		}
+		warpPool, err = warp.NewWithOptions(ctx, logger, opts)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("initialize WARP egress: %w", err)
+		}
+	}
+
+	inner, err := gateway.New(normalized, logger, telemetry.Monitor(), warpPool)
 	if err != nil {
+		if warpPool != nil {
+			warpPool.Close()
+		}
 		return nil, err
 	}
-	return &Gateway{inner: inner}, nil
+	return &Gateway{inner: inner, warpPool: warpPool}, nil
 }
 
 // DialFunc opens a TCP connection through one proxy node.
@@ -162,10 +204,18 @@ func NewBunRoundTripper(dial DialFunc, connectTimeout, responseHeaderTimeout tim
 func (g *Gateway) Handler() http.Handler { return g.inner.Handler() }
 
 // Start launches pricing metadata, model refresh and proxy health-check loops.
+// It also owns the WARP pool: a pool created by New outlives every request, so
+// it is closed once ctx ends.
 func (g *Gateway) Start(ctx context.Context) {
 	g.inner.StartPricingMetadata(ctx)
 	g.inner.StartModelRefresh(ctx)
 	g.inner.StartProxyHealthChecks(ctx)
+	if g.warpPool != nil {
+		go func() {
+			<-ctx.Done()
+			g.warpPool.Close()
+		}()
+	}
 }
 
 // AnonymousProbeRequest builds the anonymous free-tier health-probe request
